@@ -105,6 +105,9 @@ export interface Params {
   // Second-leg retrace requirement (price <= peak * this).
   secondLegRetrace: number;
   sellSlippageBps: number;
+  fadeGainCeil: number; // fade/dump exits apply below this gain
+  rung0Gain: number; // 0 = off; early partial bank
+  rung0Share: number;
 }
 
 export const DEFAULT_PARAMS: Params = {
@@ -173,6 +176,9 @@ export const DEFAULT_PARAMS: Params = {
   heatBoost: 1,
   secondLegRetrace: 0.85,
   sellSlippageBps: 10_000,
+  fadeGainCeil: 0.05,
+  rung0Gain: 0,
+  rung0Share: 0.3,
 };
 
 const LAMPORTS_PER_SOL = 1e9;
@@ -206,6 +212,7 @@ interface Trade {
   markValueSol: number;
   rung1Done: boolean;
   rung2Done: boolean;
+  rung0Done: boolean;
   closing: boolean;
   confirmed: boolean;
   secondLeg: boolean;
@@ -449,8 +456,8 @@ export function createStrategy(cfg: Params = DEFAULT_PARAMS): Bot {
           : cfg.trailFrac;
         const trailArmed = trade.peakValueSol >= cost * (1 + cfg.trailArmGain);
         if (!close && !completionHold && trailArmed && value < trade.peakValueSol * (1 - trailFrac)) close = true;
-        if (!close && !completionHold && trailingFlow(rec, now, 10) < -cfg.fadeFlow10Sol && gain < 0.05) close = true;
-        if (!close && !completionHold && dumpedNow.has(mint) && gain < 0.05) close = true;
+        if (!close && !completionHold && trailingFlow(rec, now, 10) < -cfg.fadeFlow10Sol && gain < cfg.fadeGainCeil) close = true;
+        if (!close && !completionHold && dumpedNow.has(mint) && gain < cfg.fadeGainCeil) close = true;
         if (!close && endFlatExit && gain < 0.1) close = true;
         // Flat trades get a short leash; gainers keep the long one.
         let holdLimit = gain >= cfg.extendAtGain ? cfg.maxHoldSlotsExtended : cfg.maxHoldSlots;
@@ -471,6 +478,10 @@ export function createStrategy(cfg: Params = DEFAULT_PARAMS): Bot {
             trade.rung1Done = true;
             rec.bankedRunner = true;
           }
+          continue;
+        }
+        if (cfg.rung0Gain > 0 && !trade.rung0Done && !trade.rung1Done && gain >= cfg.rung0Gain) {
+          if (sellShare(mint, cfg.rung0Share)) trade.rung0Done = true;
         }
       }
 
@@ -600,7 +611,7 @@ export function createStrategy(cfg: Params = DEFAULT_PARAMS): Bot {
           coinFor(cand.mint).attempts += 1;
           trades.set(cand.mint, {
             entrySlot: now, spentSol: amount, addRung: 0, peakValueSol: 0,
-            markValueSol: 0, rung1Done: false, rung2Done: false,
+            markValueSol: 0, rung1Done: false, rung2Done: false, rung0Done: false,
             closing: false, confirmed: false, secondLeg: cand.secondLeg, tier2: cand.tier2,
           });
         }
