@@ -10,17 +10,23 @@
 //
 // v4 structural changes over the v3 shape, each measured walk-forward
 // before adoption (see grade.md):
-//   * velocity-aware trailing stop: when a position's price is moving
-//     parabolically the trail tightens, so vertical blow-offs are
-//     banked nearer the top instead of round-tripping;
-//   * flat-trade time stop: a trade that has shown no gain after a
-//     short leash is closed to free its slot, while gainers keep the
-//     long leash;
-//   * second-leg re-entry: after the first profit rung banks, a
-//     runner that retraces with inflow intact can be re-entered once
-//     at reduced size;
-//   * score-sized first tranche: stronger launch flow earns a larger
-//     first tranche, weaker flow a smaller one.
+//   * end-of-window guard: no new entries or adds in the last ~35
+//     minutes of the six-hour window, and flat trades are closed in
+//     the last ~15 minutes — late entries cannot mature and only
+//     bleed fees and stop-outs into the flatten;
+//   * full first-rung bank: at +50% liquidation gain the whole
+//     position is banked instead of 70%, because the retained tail
+//     round-tripped to breakeven more often than it extended;
+//   * tighter sell slippage (500 bps): exits that would fill far
+//     through the decision price are refused and retried next batch
+//     rather than dumped into a two-slot-old hole.
+//
+// Measured and rejected on the same walk-forward protocol: velocity
+// trailing stops, flat-trade time stops, second-leg re-entries,
+// score-sized tranches, a marginal-coin probe tier, violent-launch
+// and graduation lanes, screen relaxations in every direction, and
+// wider stops/goals. The launch screen's exclusions pay; the money
+// is in banking confirmed winners cleanly and not bleeding late.
 //
 // Determinism: only the batch stream is read. Maps iterate in
 // insertion order, flow sums accumulate newest print first, and
@@ -146,7 +152,7 @@ export const DEFAULT_PARAMS: Params = {
   trailFrac: 0.09,
   velocityTrail: 0,
   rung1Gain: 0.5,
-  rung1Share: 0.7,
+  rung1Share: 1.0,
   rung2Gain: 1.5,
   rung2Share: 0.3,
   maxHoldSlots: 400,
@@ -170,12 +176,12 @@ export const DEFAULT_PARAMS: Params = {
   tier2: 0,
   tier2TrancheSol: 0.04,
   tier2ConfirmGain: 0.2,
-  endEntryHaltSecs: 0,
-  endFlatExitSecs: 0,
+  endEntryHaltSecs: 19800,
+  endFlatExitSecs: 20700,
   completionHoldRq: 0,
   heatBoost: 1,
   secondLegRetrace: 0.85,
-  sellSlippageBps: 10_000,
+  sellSlippageBps: 500,
   fadeGainCeil: 0.05,
   rung0Gain: 0,
   rung0Share: 0.3,
