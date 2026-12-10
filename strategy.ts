@@ -90,6 +90,11 @@ export interface Params {
   equityHaltSol: number;
   coldHeatScale: number;
   warmHeatScale: number;
+  // Marginal tier: coins failing only the soft launch screens get a
+  // tiny probe tranche and must confirm harder before scaling.
+  tier2: number; // 0 = off
+  tier2TrancheSol: number;
+  tier2ConfirmGain: number;
 }
 
 export const DEFAULT_PARAMS: Params = {
@@ -149,6 +154,9 @@ export const DEFAULT_PARAMS: Params = {
   equityHaltSol: 7.2,
   coldHeatScale: 0,
   warmHeatScale: 0.5,
+  tier2: 0,
+  tier2TrancheSol: 0.04,
+  tier2ConfirmGain: 0.2,
 };
 
 const LAMPORTS_PER_SOL = 1e9;
@@ -185,6 +193,7 @@ interface Trade {
   closing: boolean;
   confirmed: boolean;
   secondLeg: boolean;
+  tier2: boolean;
 }
 
 function goalFor(cfg: Params, gain: number, scale: number, secondLeg: boolean): number {
@@ -441,7 +450,7 @@ export function createStrategy(cfg: Params = DEFAULT_PARAMS): Bot {
       }
 
       // ---- entry screens ----
-      interface Candidate { mint: Pubkey; score: number; flow10: number; trancheSol: number; secondLeg: boolean }
+      interface Candidate { mint: Pubkey; score: number; flow10: number; trancheSol: number; secondLeg: boolean; tier2: boolean }
 
       function screen(mint: Pubkey): Candidate | null {
         const curve = state.curves.get(mint);
@@ -483,12 +492,46 @@ export function createStrategy(cfg: Params = DEFAULT_PARAMS): Bot {
           tranche = cfg.firstTrancheSol * k;
         }
         if (secondLeg) tranche *= cfg.secondLegSizeFrac;
-        return { mint, score: flow10, flow10, trancheSol: tranche, secondLeg };
+        return { mint, score: flow10, flow10, trancheSol: tranche, secondLeg, tier2: false };
+      }
+
+      // Marginal tier: passes the hard flow/breadth checks but fails a
+      // soft launch screen (bundle size, creator-buy band, first
+      // outside buy, one big sell, or a hotter curve). Tiny tranche;
+      // scaling needs a stronger confirmation gain.
+      function screenTier2(mint: Pubkey): Candidate | null {
+        if (cfg.tier2 <= 0) return null;
+        const curve = state.curves.get(mint);
+        if (curve === undefined || curve.complete) return null;
+        if (pendingMints.has(mint) || probes.has(mint) || trades.has(mint)) return null;
+        const rec = coins.get(mint)!;
+        if (rec.bornSlot === null || rec.creatorDumped) return null;
+        const age = now - rec.bornSlot;
+        if (age < 2 || age > cfg.maxEntryAgeSlots + 30) return null;
+        if (rec.attempts >= cfg.maxAttemptsPerCoin) return null;
+        if (now - rec.lastExitSlot < cfg.reentryCooldownSlots) return null;
+        const rq = Number(curve.real_quote_reserves) / LAMPORTS_PER_SOL;
+        if (rq < cfg.minRealQuoteSol || rq > cfg.maxRealQuoteSol + 6) return null;
+        const px = Number(curve.virtual_quote_reserves) / Number(curve.virtual_token_reserves);
+        if (rec.launchPx > 0 && px / rec.launchPx - 1 > cfg.maxRunupFromLaunch) return null;
+        if (rec.createSlotBuyers.size > 8) return null;
+        if (rec.biggestSellSol > 1.0) return null;
+        if (rec.creatorBuySol > 6) return null;
+        if (rec.firstOutsideBuySol < 0.1) return null;
+        if (rec.prints.length < cfg.minPrints) return null;
+        if (holderCount(rec) < cfg.minHolders) return null;
+        const newest = rec.prints[rec.prints.length - 1];
+        if (newest === undefined || !newest.buy) return null;
+        const flow10 = trailingFlow(rec, now, 10);
+        if (flow10 < cfg.minNetFlow10Sol) return null;
+        if (windowMove(rec, now, 10) <= 0) return null;
+        if (distinctBuyers(rec, now, 30) < cfg.minBuyers30) return null;
+        return { mint, score: flow10 - 100, flow10, trancheSol: cfg.tier2TrancheSol, secondLeg: false, tier2: true };
       }
 
       const candidates: Candidate[] = [];
       for (const mint of traded) {
-        const cand = screen(mint);
+        const cand = screen(mint) ?? screenTier2(mint);
         if (cand !== null) candidates.push(cand);
       }
       candidates.sort((a, b) => b.score - a.score || (a.mint < b.mint ? -1 : 1));
@@ -520,7 +563,7 @@ export function createStrategy(cfg: Params = DEFAULT_PARAMS): Bot {
           trades.set(cand.mint, {
             entrySlot: now, spentSol: amount, addRung: 0, peakValueSol: 0,
             markValueSol: 0, rung1Done: false, rung2Done: false,
-            closing: false, confirmed: false, secondLeg: cand.secondLeg,
+            closing: false, confirmed: false, secondLeg: cand.secondLeg, tier2: cand.tier2,
           });
         }
 
@@ -537,9 +580,11 @@ export function createStrategy(cfg: Params = DEFAULT_PARAMS): Bot {
           const goal = goalFor(cfg, gain, scale, trade.secondLeg);
 
           let desired = 0;
-          if (trade.addRung === 0 && gain >= cfg.confirm1Gain) desired = cfg.confirm1Sol;
+          const confirm1 = trade.tier2 ? cfg.tier2ConfirmGain : cfg.confirm1Gain;
+          if (trade.addRung === 0 && gain >= confirm1) desired = cfg.confirm1Sol;
           else if (trade.addRung >= 1 && gain >= cfg.confirm2Gain) desired = cfg.confirm2Sol;
-          const accumulating = desired <= 0 && gain >= cfg.accumMinGain && flow10 >= cfg.accumMinFlow10Sol && trade.spentSol < goal;
+          const accumGainFloor = trade.tier2 ? cfg.tier2ConfirmGain : cfg.accumMinGain;
+          const accumulating = desired <= 0 && gain >= accumGainFloor && flow10 >= cfg.accumMinFlow10Sol && trade.spentSol < goal;
           if (accumulating) desired = goal - trade.spentSol;
           if (desired <= 0) continue;
 
