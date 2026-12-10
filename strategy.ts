@@ -95,6 +95,16 @@ export interface Params {
   tier2: number; // 0 = off
   tier2TrancheSol: number;
   tier2ConfirmGain: number;
+  // End-of-window guard (seconds since first event; 0 = off).
+  endEntryHaltSecs: number;
+  endFlatExitSecs: number;
+  // Completion hold: above this real reserve, trail/fade exits pause.
+  completionHoldRq: number; // 0 = off
+  // Heat boost: stake goal multiplier in a hot tape.
+  heatBoost: number; // 1 = off
+  // Second-leg retrace requirement (price <= peak * this).
+  secondLegRetrace: number;
+  sellSlippageBps: number;
 }
 
 export const DEFAULT_PARAMS: Params = {
@@ -157,6 +167,12 @@ export const DEFAULT_PARAMS: Params = {
   tier2: 0,
   tier2TrancheSol: 0.04,
   tier2ConfirmGain: 0.2,
+  endEntryHaltSecs: 0,
+  endFlatExitSecs: 0,
+  completionHoldRq: 0,
+  heatBoost: 1,
+  secondLegRetrace: 0.85,
+  sellSlippageBps: 10_000,
 };
 
 const LAMPORTS_PER_SOL = 1e9;
@@ -196,10 +212,10 @@ interface Trade {
   tier2: boolean;
 }
 
-function goalFor(cfg: Params, gain: number, scale: number, secondLeg: boolean): number {
+function goalFor(cfg: Params, gain: number, scale: number, secondLeg: boolean, heatMult = 1): number {
   let goal = gain >= cfg.boostAtGain ? cfg.stakeGoalSol * cfg.boostMultiple : cfg.stakeGoalSol;
   if (secondLeg) goal *= cfg.secondLegSizeFrac;
-  return goal * scale;
+  return goal * scale * heatMult;
 }
 
 export function createStrategy(cfg: Params = DEFAULT_PARAMS): Bot {
@@ -287,6 +303,22 @@ export function createStrategy(cfg: Params = DEFAULT_PARAMS): Bot {
     return base;
   }
 
+  // Hot-tape goal multiplier: 1 unless the tape is hot and heatBoost set.
+  function heatGoalMult(nowSlot: number): number {
+    if (cfg.heatBoost <= 1) return 1;
+    let sampled = 0;
+    let hot = 0;
+    for (const rec of coins.values()) {
+      if (rec.bornSlot === null || rec.launchPx <= 0) continue;
+      const age = nowSlot - rec.bornSlot;
+      if (age < 200 || age > 2000) continue;
+      sampled += 1;
+      if (rec.peakPx / rec.launchPx >= 1.5) hot += 1;
+    }
+    if (sampled < 20) return 1;
+    return hot / sampled >= 0.1 ? cfg.heatBoost : 1;
+  }
+
   // SOL the whole position would net if sold into this batch's marks.
   function liquidationSol(state: BotState, mint: Pubkey, batch: Batch): number {
     const held = state.positions.get(mint);
@@ -370,13 +402,16 @@ export function createStrategy(cfg: Params = DEFAULT_PARAMS): Bot {
       for (const mint of state.positions.keys()) equity += Math.max(0, liquidationSol(state, mint, batch));
       let scale = equity < cfg.equityHaltSol ? 0 : equity < cfg.equityHalveSol ? 0.5 : 1;
       scale = heatScale(scale, now);
+      const elapsedSecs = firstEventTime !== null && lastEventTime !== null ? lastEventTime - firstEventTime : 0;
+      const entriesHalted = cfg.endEntryHaltSecs > 0 && elapsedSecs > cfg.endEntryHaltSecs;
+      const endFlatExit = cfg.endFlatExitSecs > 0 && elapsedSecs > cfg.endFlatExitSecs;
 
       function sellShare(mint: Pubkey, share: number): boolean {
         const held = state.positions.get(mint);
         if (held === undefined || orders.length >= orderCap || pendingMints.has(mint)) return false;
         const part = (held.token_amount * BigInt(Math.round(share * 1000))) / 1000n;
         if (part <= 0n) return false;
-        orders.push({ side: 'sell', mint, token_amount: part, max_slippage_bps: 10_000 });
+        orders.push({ side: 'sell', mint, token_amount: part, max_slippage_bps: cfg.sellSlippageBps });
         return true;
       }
 
@@ -405,15 +440,18 @@ export function createStrategy(cfg: Params = DEFAULT_PARAMS): Bot {
         let close = trade.closing;
         if (!close && gain <= -cfg.stopLossFrac) close = true;
         if (!close && trade.rung1Done && gain < 0) close = true;
+        const rqNow = Number(curve.real_quote_reserves) / LAMPORTS_PER_SOL;
+        const completionHold = cfg.completionHoldRq > 0 && rqNow >= cfg.completionHoldRq;
         // Trail, tightened when the last 10 slots moved parabolically.
         const vel10 = windowMove(rec, now, 10);
         const trailFrac = cfg.velocityTrail > 0 && vel10 > 0.25
           ? cfg.trailFrac * (1 - cfg.velocityTrail)
           : cfg.trailFrac;
         const trailArmed = trade.peakValueSol >= cost * (1 + cfg.trailArmGain);
-        if (!close && trailArmed && value < trade.peakValueSol * (1 - trailFrac)) close = true;
-        if (!close && trailingFlow(rec, now, 10) < -cfg.fadeFlow10Sol && gain < 0.05) close = true;
-        if (!close && dumpedNow.has(mint) && gain < 0.05) close = true;
+        if (!close && !completionHold && trailArmed && value < trade.peakValueSol * (1 - trailFrac)) close = true;
+        if (!close && !completionHold && trailingFlow(rec, now, 10) < -cfg.fadeFlow10Sol && gain < 0.05) close = true;
+        if (!close && !completionHold && dumpedNow.has(mint) && gain < 0.05) close = true;
+        if (!close && endFlatExit && gain < 0.1) close = true;
         // Flat trades get a short leash; gainers keep the long one.
         let holdLimit = gain >= cfg.extendAtGain ? cfg.maxHoldSlotsExtended : cfg.maxHoldSlots;
         if (cfg.flatHoldSlots > 0 && gain < cfg.flatGainCeil) holdLimit = Math.min(holdLimit, cfg.flatHoldSlots);
@@ -471,7 +509,7 @@ export function createStrategy(cfg: Params = DEFAULT_PARAMS): Bot {
         if (rq < cfg.minRealQuoteSol || rq > rqCap) return null;
         const px = Number(curve.virtual_quote_reserves) / Number(curve.virtual_token_reserves);
         if (!secondLeg && rec.launchPx > 0 && px / rec.launchPx - 1 > cfg.maxRunupFromLaunch) return null;
-        if (secondLeg && rec.peakPx > 0 && px > rec.peakPx * 0.85) return null; // need a real retrace
+        if (secondLeg && rec.peakPx > 0 && px > rec.peakPx * cfg.secondLegRetrace) return null; // need a real retrace
         if (rec.createSlotBuyers.size > cfg.maxCreateSlotBuyers) return null;
         if (rec.biggestSellSol > cfg.maxSingleSellSol && !secondLeg) return null;
         if (rec.creatorBuySol < cfg.minCreatorBuySol || rec.creatorBuySol > cfg.maxCreatorBuySol) return null;
@@ -544,7 +582,7 @@ export function createStrategy(cfg: Params = DEFAULT_PARAMS): Bot {
         exposure += Math.max(trade.spentSol, chainCost);
       }
 
-      if (scale > 0) {
+      if (scale > 0 && !entriesHalted) {
         // ---- first tranches, strongest candidate first ----
         for (const cand of candidates) {
           if (orders.length >= orderCap || slotsFree <= 0) break;
@@ -577,7 +615,7 @@ export function createStrategy(cfg: Params = DEFAULT_PARAMS): Bot {
           const cost = Number(held.cost_lamports) / LAMPORTS_PER_SOL;
           const gain = cost > 0 ? trade.markValueSol / cost - 1 : 0;
           const flow10 = trailingFlow(coinFor(mint), now, 10);
-          const goal = goalFor(cfg, gain, scale, trade.secondLeg);
+          const goal = goalFor(cfg, gain, scale, trade.secondLeg, heatGoalMult(now));
 
           let desired = 0;
           const confirm1 = trade.tier2 ? cfg.tier2ConfirmGain : cfg.confirm1Gain;
